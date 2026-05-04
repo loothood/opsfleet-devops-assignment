@@ -105,9 +105,115 @@ resource "kubectl_manifest" "karpenter_node_pool" {
 
       # Safety limits — never provision more than this
       limits:
-        cpu: "100"
-        memory: 200Gi
+        cpu: "${var.karpenter_cpu_limit}"
+        memory: ${var.karpenter_memory_limit}
   YAML
 
   depends_on = [kubectl_manifest.karpenter_node_class]
+}
+
+# ---------------------------------------------------------------------------
+# EC2NodeClass for x86 (amd64) nodes
+# ---------------------------------------------------------------------------
+resource "kubectl_manifest" "karpenter_node_class_x86" {
+  yaml_body = <<-YAML
+    apiVersion: karpenter.k8s.aws/v1
+    kind: EC2NodeClass
+    metadata:
+      name: x86
+    spec:
+      # Latest Amazon Linux 2023 AMI for x86_64
+      amiSelectorTerms:
+        - alias: al2023@latest
+
+      role: "${module.karpenter.node_iam_role_name}"
+
+      subnetSelectorTerms:
+        - tags:
+            karpenter.sh/discovery: "${var.cluster_name}"
+
+      securityGroupSelectorTerms:
+        - tags:
+            karpenter.sh/discovery: "${var.cluster_name}"
+
+      blockDeviceMappings:
+        - deviceName: /dev/xvda
+          ebs:
+            volumeSize: 20Gi
+            volumeType: gp3
+            encrypted: true
+            deleteOnTermination: true
+
+      tags:
+        Environment: ${var.environment}
+        ManagedBy: karpenter
+  YAML
+
+  depends_on = [helm_release.karpenter]
+}
+
+# ---------------------------------------------------------------------------
+# NodePool for x86 (amd64) — Spot preferred, On-Demand fallback
+# For workloads that don't have arm64 builds
+# ---------------------------------------------------------------------------
+resource "kubectl_manifest" "karpenter_node_pool_x86" {
+  yaml_body = <<-YAML
+    apiVersion: karpenter.sh/v1
+    kind: NodePool
+    metadata:
+      name: x86-spot
+    spec:
+      template:
+        metadata:
+          labels:
+            arch: amd64
+        spec:
+          nodeClassRef:
+            group: karpenter.k8s.aws
+            kind: EC2NodeClass
+            name: x86
+
+          requirements:
+            # x86_64 only
+            - key: "kubernetes.io/arch"
+              operator: In
+              values: ["amd64"]
+
+            # Spot preferred, On-Demand fallback
+            - key: "karpenter.sh/capacity-type"
+              operator: In
+              values: ["spot", "on-demand"]
+
+            # x86 instance families:
+            # m6i/m7i = general purpose
+            # c6i/c7i = compute optimised
+            # t3       = burstable (good for dev)
+            - key: "node.kubernetes.io/instance-type"
+              operator: In
+              values:
+                - t3.medium
+                - t3.large
+                - m6i.large
+                - m6i.xlarge
+                - m7i.large
+                - m7i.xlarge
+                - c6i.large
+                - c6i.xlarge
+                - c7i.large
+                - c7i.xlarge
+
+            - key: "topology.kubernetes.io/zone"
+              operator: In
+              values: ${jsonencode(local.azs)}
+
+      disruption:
+        consolidationPolicy: WhenEmptyOrUnderutilized
+        consolidateAfter: 30s
+
+      limits:
+        cpu: "${var.karpenter_cpu_limit}"
+        memory: ${var.karpenter_memory_limit}
+  YAML
+
+  depends_on = [kubectl_manifest.karpenter_node_class_x86]
 }
